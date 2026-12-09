@@ -100,6 +100,34 @@ describe('repo stewardship and Repo Role management', () => {
     expect(audit).toEqual({ action: 'repo_stewardship.decline', outcome: 'succeeded' });
   });
 
+  it('appoints one Steward when multiple admins approve the same request simultaneously', async () => {
+    const repo = await insertTestRepo(env);
+    const firstAdmin = await makeAdmin();
+    const secondAdmin = await makeAdmin('second-admin', 801);
+    // TA2: Use the UUID returned by the normal request flow so the race reaches the approval handler.
+    const applicant = await createTestSession(env, { github_user_id: 711, github_login: 'candidate' });
+    fetchMock.when(req => req.method === 'GET' && req.url === 'https://api.github.com/users/candidate')
+      .respondWith(Response.json({ id: 711, login: 'candidate', name: 'Candidate' }));
+    const submitted = await SELF.fetch(request(`/api/workspace/repos/${repo.id}/management`, 'POST', applicant, makeCsrf()));
+    expect(submitted.status).toBe(200);
+    const requestId = (await submitted.json()).request.id as string;
+    const path = `/api/workspace/repos/${repo.id}/stewardship-requests/${requestId}`;
+
+    // TA2: Have two admins approve the same pending request concurrently.
+    // Only one appointment and one successful audit entry should result, so retries cannot record two approvals.
+    const responses = await Promise.all([firstAdmin, secondAdmin].map(admin =>
+      SELF.fetch(request(path, 'POST', admin, makeCsrf(), { decision: 'approve' })),
+    ));
+    const statuses = responses.map(response => response.status).sort((a, b) => a - b);
+    expect([[200, 404], [200, 409]]).toContainEqual(statuses);
+    const stewards = await env.DB.prepare('SELECT github_user_id FROM repository_stewards WHERE oasis_repo_id = ?')
+      .bind(repo.id).all();
+    expect(stewards.results).toEqual([{ github_user_id: 711 }]);
+    const approvals = await env.DB.prepare(`SELECT COUNT(*) AS count FROM privileged_action_audit
+      WHERE action = 'repo_stewardship.approve' AND outcome = 'succeeded'`).first();
+    expect(approvals).toEqual({ count: 1 });
+  });
+
   it('shows OASIS admins pending requests and each requestor only their own status', async () => {
     const firstRepo = await insertTestRepo(env);
     const applicant = await createTestSession(env, { github_user_id: 711, github_login: 'first-person' });

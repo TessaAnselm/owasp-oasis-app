@@ -362,3 +362,35 @@ repository. `npm run db:seed` applies the current `schema.sql` snapshot and
 development seed data to the local D1 database; upgrade behavior must be
 validated by applying ordered files from `migrations/` to a separate empty
 local database. Never use the seed command against a remote database.
+
+### Locally added TA2 tests for PR 149
+
+These tests were added in the local `owasp-oasis-app-pr149` worktree. Each test
+has a `TA2` code comment explaining what it checks and why.
+
+| Added test | File | What it verifies |
+| --- | --- | --- |
+| Seeded maintainer workflow | [workflow.test.ts](tests/worker/integration/workflow.test.ts) | Decisions stay tied to the reviewed commit when the candidate revision or GitHub access changes. |
+| Review reason boundaries | [workflow.test.ts](tests/worker/integration/workflow.test.ts) | A Unicode reason at the length limit is accepted. Missing, blank, and overlong reasons leave decision history intact. |
+| Concurrent Steward approval | [repoManagement.test.ts](tests/worker/integration/repoManagement.test.ts) | Two admins approving the same request produce one appointment and one successful audit entry. |
+| Concurrent upstream submission | [workflow.test.ts](tests/worker/integration/workflow.test.ts) | Overlapping requests and retries after a lost GitHub response produce only one upstream PR. |
+| Queue reads during updates | [workflow.test.ts](tests/worker/integration/workflow.test.ts) | Candidate and current-revision vote counts stay consistent while decisions are saved. Local latency is recorded for diagnosis. |
+| Database upgrade | [test_pr149_upgrade.py](tests/scripts/test_pr149_upgrade.py) | The stewardship migrations preserve sample records from the Preview schema. |
+
+Run both commands from `owasp-oasis-app-pr149`:
+
+```bash
+npm run check
+python3 tests/scripts/test_pr149_upgrade.py
+```
+
+The existing `npm run check` command includes the TA2 Worker tests and uses
+mocked GitHub responses. The database upgrade test runs separately with Python 3
+and Git.
+
+This test loads the local `origin/preview` schema, seeds synthetic legacy rows,
+and applies the five stewardship migrations in an in-memory SQLite database.
+Set `OASIS_PREVIEW_REF` to a locally available ref or commit to test a different
+Preview baseline. Record the exact baseline commit with the result. This checks
+the feature SQL and schema compatibility. Wrangler migration tracking and a
+signed-in GitHub walkthrough should be verified separately in controlled staging.

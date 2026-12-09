@@ -343,6 +343,191 @@ describe('maintainer and upstream workflow', () => {
       .toMatchObject({ count: 1 });
   });
 
+  it('accepts a Unicode review reason at the limit and leaves history intact for rejected lengths', async () => {
+    await insertTestPR(env);
+    mockLiveCandidatePR('test-head-sha');
+    const admin = await createTestSession(env, { github_user_id: 7505051, github_login: 'humor4fun' });
+    const reason = 'é'.repeat(2000);
+    const decide = (value?: string) => SELF.fetch(requestWithSession(
+      '/api/pr-panel/1001/maintainer-decision', admin, makeCsrf(), { decision: 'accepted', reason: value },
+    ));
+
+    expect((await decide(reason)).status).toBe(200);
+    for (const invalid of [undefined, '', '   ', reason + 'é']) {
+      expect((await decide(invalid)).status).toBe(400);
+    }
+
+    // TA2: Exercise Unicode at the reason limit and reject missing, blank, or overlong reasons.
+    // Verify validation failures leave the saved decision intact so review history stays reliable.
+    const history = await env.DB.prepare('SELECT reason FROM maintainer_decisions WHERE pr_id = 1001').all();
+    expect(history.results).toEqual([{ reason }]);
+  });
+
+  it.each([149, 20261208])('keeps decisions bound to revisions over seeded workflow actions (%i)', async seed => {
+    const repo = await insertTestRepo(env);
+    await env.DB.prepare("UPDATE repos SET upstream_url = 'https://github.com/upstream/project' WHERE id = ?").bind(repo.id).run();
+    await insertTestPR(env);
+    await env.DB.prepare(`INSERT INTO verified_upstream_maintainers
+      (oasis_repo_id, upstream_repo_github_id, upstream_full_name, github_user_id, github_login, github_permission, verified_at, created_at, updated_at)
+      VALUES (?, 500, 'upstream/project', 811, 'maintainer', 'maintain', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`)
+      .bind(repo.id).run();
+    const maintainer = await createTestSession(env, { github_user_id: 811, github_login: 'maintainer' });
+    const setLiveSha = mockLiveCandidatePR('test-head-sha');
+    let liveSha = 'test-head-sha';
+    let syncedSha = liveSha;
+    let canMaintain = true;
+    fetchMock.when(req => req.method === 'GET' && req.url === 'https://api.github.com/repos/upstream/project')
+      .respondWith(async () => Response.json({ id: 500, permissions: { maintain: canMaintain } }));
+
+    // TA2: Vary GitHub access and the live and synced revisions before submitting decisions.
+    // This checks that stale or unauthorized decisions never enter history. Seeds and traces make failures repeatable.
+    const actions = ['advance', 'sync', 'approve', 'request changes', 'revoke', 'restore'] as const;
+    let random = seed;
+    const trace: string[] = [];
+    for (let step = 0; step < 48; step++) {
+      random = (Math.imul(random, 1664525) + 1013904223) >>> 0;
+      const action = actions[(random >>> 16) % actions.length];
+      trace.push(action);
+      const context = `seed ${seed}, steps: ${trace.join(', ')}`;
+      if (action === 'advance') {
+        liveSha = `revision-${step}`;
+        setLiveSha(liveSha);
+      } else if (action === 'sync') {
+        syncedSha = liveSha;
+        await env.DB.prepare('UPDATE pull_requests SET head_sha = ? WHERE id = 1001').bind(syncedSha).run();
+      } else if (action === 'revoke' || action === 'restore') {
+        canMaintain = action === 'restore';
+      } else {
+        const reason = `Seeded review at step ${step}`;
+        const decision = action === 'approve' ? 'accepted' : 'changes_requested';
+        const response = await SELF.fetch(requestWithSession('/api/pr-panel/1001/maintainer-decision', maintainer, makeCsrf(), { decision, reason }));
+        const saved = await env.DB.prepare('SELECT head_sha, decision FROM maintainer_decisions WHERE pr_id = 1001 AND reason = ?')
+          .bind(reason).first();
+        const expectedStatus = !canMaintain ? 403 : syncedSha !== liveSha ? 409 : 200;
+        expect(response.status, context).toBe(expectedStatus);
+        expect(saved, context).toEqual(expectedStatus === 200 ? { head_sha: liveSha, decision } : null);
+      }
+    }
+    expect(new Set(trace)).toEqual(new Set(actions));
+  });
+
+  it('creates one upstream PR during overlapping submissions and reconciles a lost response', async () => {
+    const repo = await insertTestRepo(env);
+    await env.DB.prepare("UPDATE repos SET upstream_url = 'https://github.com/upstream/project' WHERE id = ?").bind(repo.id).run();
+    await insertTestPR(env);
+    mockLiveCandidatePR('test-head-sha');
+    const admin = await createTestSession(env, { github_user_id: 7505051, github_login: 'humor4fun' });
+    const accepted = await SELF.fetch(requestWithSession('/api/pr-panel/1001/maintainer-decision', admin, makeCsrf(), {
+      decision: 'accepted', reason: 'Reviewed the candidate.',
+    }));
+    expect(accepted.status).toBe(200);
+    fetchMock.when(req => req.method === 'GET' && req.url === 'https://api.github.com/repos/upstream/project')
+      .respondWith(Response.json({ default_branch: 'main' }));
+
+    const upstreamPR = {
+      id: 9042, number: 42, state: 'open', html_url: 'https://github.com/upstream/project/pull/42',
+      body: 'Submitted from OASIS candidate PR https://github.com/owasp-oasis/test-repo/pull/1',
+      head: { sha: 'test-head-sha', ref: 'fix/sql-injection', repo: { full_name: 'owasp-oasis/test-repo' } },
+      base: { ref: 'main' },
+    };
+    let createCalls = 0;
+    let available = false;
+    let markStarted!: () => void;
+    let loseResponse!: () => void;
+    const started = new Promise<void>(resolve => { markStarted = resolve; });
+    const responseLost = new Promise<void>(resolve => { loseResponse = resolve; });
+    fetchMock.when(req => req.method === 'POST' && req.url === 'https://api.github.com/repos/upstream/project/pulls')
+      .respondWith(async () => {
+        createCalls++;
+        if (createCalls > 1) return Response.json(upstreamPR, { status: 201 });
+        markStarted();
+        await responseLost;
+        available = true;
+        throw new Error('Simulated lost response after GitHub created the PR');
+      });
+    fetchMock.when(req => req.method === 'GET' && req.url.startsWith('https://api.github.com/repos/upstream/project/pulls?'))
+      .respondWith(async () => Response.json(available ? [upstreamPR] : []));
+    const submit = () => SELF.fetch(requestWithSession('/api/pr-panel/1001/submit-upstream', admin, makeCsrf(), { confirm: true }));
+
+    // TA2: Hold the first GitHub create open while duplicate requests arrive, then simulate a lost response.
+    // This checks that concurrent requests and retries reuse one submission and recover the existing upstream PR.
+    const first = submit();
+    try {
+      const race = await Promise.race([started.then(() => null), first]);
+      expect(race, 'First submission should reach the mocked GitHub create').toBeNull();
+      const concurrent = await Promise.all(Array.from({ length: 8 }, submit));
+      for (const response of concurrent) {
+        expect(response.status).toBe(200);
+        expect((await response.json()).upstream_submission.status).toBe('pending');
+      }
+    } finally {
+      loseResponse();
+      await first;
+    }
+
+    const retry = await submit();
+    expect(retry.status).toBe(200);
+    expect((await retry.json()).upstream_submission).toMatchObject({
+      status: 'open', upstream_pr_number: 42, validated_head_sha: 'test-head-sha',
+    });
+    expect(createCalls).toBe(1);
+    const rows = await env.DB.prepare('SELECT upstream_pr_number FROM upstream_submissions WHERE source_pr_id = 1001').all();
+    expect(rows.results).toEqual([{ upstream_pr_number: 42 }]);
+  });
+
+  it('keeps queue and revision evidence counts consistent during overlapping reads and decisions', async () => {
+    for (let repoNumber = 1; repoNumber <= 4; repoNumber++) {
+      const repo = await insertTestRepo(env, { name: `queue-repo-${repoNumber}` });
+      for (let number = 1; number <= 16; number++) {
+        await insertTestPR(env, { id: repoNumber * 100 + number, repo_id: repo.id, repo_name: repo.name, number });
+      }
+    }
+    await insertTestPR(env);
+    const votes = Array.from({ length: 48 }, (_, index) => env.DB.prepare(`
+      INSERT INTO user_votes (github_login, pr_id, repo_name, pr_number, decision, head_sha, voted_at)
+      VALUES (?, 1001, 'test-repo', 1, 'accept', ?, CURRENT_TIMESTAMP)
+    `).bind(`validator-${index}`, index < 32 ? 'test-head-sha' : 'previous-sha'));
+    await env.DB.batch(votes);
+
+    const admin = await createTestSession(env, { github_user_id: 7505051, github_login: 'humor4fun' });
+    const headers = { Cookie: buildCookieHeader(admin.sessionCookie, admin.tokenCookie) };
+    mockLiveCandidatePR('test-head-sha');
+    const started = performance.now();
+    // TA2: Read the queue and current-revision vote evidence while decisions are being recorded.
+    // This checks that candidates stay unique, older votes stay out of current evidence, and the queue reflects approval.
+    // Local timings help diagnose slowdowns without setting a production performance threshold.
+    const samples = await Promise.all(Array.from({ length: 12 }, async (_, index) => {
+      const start = performance.now();
+      const [queue, evidence, decision] = await Promise.all([
+        SELF.fetch(new Request('http://localhost/api/workspace/prs', { headers })),
+        SELF.fetch(new Request('http://localhost/api/pr-panel/1001/validation-evidence', { headers })),
+        index < 3 ? SELF.fetch(requestWithSession('/api/pr-panel/1001/maintainer-decision', admin, makeCsrf(), {
+          decision: 'accepted', reason: `Reviewed candidate ${index}.`,
+        })) : null,
+      ]);
+      expect(queue.status).toBe(200);
+      const candidates = await queue.json<{ id: number }[]>();
+      expect(candidates).toHaveLength(65);
+      expect(new Set(candidates.map(candidate => candidate.id)).size).toBe(65);
+      expect(evidence.status).toBe(200);
+      const record = await evidence.json<{ counts: unknown; participants: unknown[] }>();
+      expect(record.counts).toEqual({ accept: 32, modify: 0, reject: 0 });
+      expect(record.participants).toHaveLength(32);
+      if (decision) expect(decision.status).toBe(200);
+      return performance.now() - start;
+    }));
+    const finalQueue = await SELF.fetch(new Request('http://localhost/api/workspace/prs', { headers }));
+    expect(finalQueue.status).toBe(200);
+    const finalCandidates = await finalQueue.json<{ id: number; maintainer_decision?: string; maintainer_decision_head_sha?: string }[]>();
+    expect(finalCandidates.find(candidate => candidate.id === 1001)).toMatchObject({
+      maintainer_decision: 'accepted',
+      maintainer_decision_head_sha: 'test-head-sha',
+    });
+    const sorted = samples.sort((a, b) => a - b);
+    const p95 = sorted[Math.ceil(sorted.length * 0.95) - 1];
+    console.info(`Local queue burst: p95 ${p95.toFixed(1)} ms, total ${(performance.now() - started).toFixed(1)} ms`);
+  });
+
   it('communicates upstream review requests and merge outcomes on refresh', async () => {
     await insertTestPR(env);
     await env.DB.prepare("UPDATE pull_requests SET head_sha = 'abc123456789' WHERE id = 1001").run();
