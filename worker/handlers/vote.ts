@@ -51,7 +51,11 @@ export async function handleVote(request: Request, env: Env): Promise<Response> 
   // 4. Parse + validate body
   let body: Record<string, unknown>;
   try {
-    body = await request.json() as Record<string, unknown>;
+    const jsonBody: unknown = await request.json();
+    if (!jsonBody || typeof jsonBody !== 'object' || Array.isArray(jsonBody)) {
+      return jsonErr('JSON body must be an object', 400, request);
+    }
+    body = jsonBody as Record<string, unknown>;
   } catch {
     return jsonErr('Invalid JSON body', 400, request);
   }
@@ -83,6 +87,29 @@ export async function handleVote(request: Request, env: Env): Promise<Response> 
   const blockingIssues = typeof body['blocking_issues'] === 'string' ? body['blocking_issues'].trim() : '';
   const toReconsider   = typeof body['to_reconsider'] === 'string' ? body['to_reconsider'].trim() : '';
   const notes          = typeof body['notes'] === 'string' ? body['notes'].trim() : '';
+  const assessmentRules = {
+    vulnerability_assessment: ['yes', 'no', 'hardening', 'not_enough_information', 'duplicate'],
+    introduced_vulnerability: ['yes', 'no', 'unknown'],
+    security_issue_addressed: ['yes', 'no', 'needs_modification', 'not_enough_information'],
+    breaks_codebase: ['yes', 'no', 'unknown'],
+  } as const;
+  const assessment: Record<keyof typeof assessmentRules, string | null> = {
+    vulnerability_assessment: null,
+    introduced_vulnerability: null,
+    security_issue_addressed: null,
+    breaks_codebase: null,
+  };
+  for (const [field, values] of Object.entries(assessmentRules) as [keyof typeof assessmentRules, readonly string[]][]) {
+    const answer = body[field];
+    if (answer === undefined || answer === null) continue;
+    if (typeof answer !== 'string' || !values.includes(answer)) {
+      return jsonErr(`${field} must be one of: ${values.join(', ')}`, 400, request);
+    }
+    assessment[field] = answer;
+  }
+  if (decision === 'duplicate' && Object.values(assessment).some(answer => answer !== null)) {
+    return jsonErr('Assessment answers are available for Accept, Modify, and Reject decisions', 400, request);
+  }
   let parentPrNumber: number | null = null;
   let parentPrId: number | null = null;
   let resolvedParentId: number | null = null;
@@ -118,7 +145,7 @@ export async function handleVote(request: Request, env: Env): Promise<Response> 
 
   // 6. PR existence + must be open
   const pr = await env.DB.prepare(
-    `SELECT p.id, p.repo_id, p.repo_name, p.number, p.state
+    `SELECT p.id, p.repo_id, p.repo_name, p.number, p.state, p.head_sha
        FROM pull_requests p JOIN repos r ON r.id = p.repo_id
       WHERE p.id = ? AND p.deleted = 0 AND r.active = 1`,
   ).bind(prId).first<{
@@ -127,9 +154,11 @@ export async function handleVote(request: Request, env: Env): Promise<Response> 
     repo_name: string;
     number: number;
     state: string;
+    head_sha: string | null;
   }>();
   if (!pr) return jsonErr('PR not found', 404, request);
   if (pr.state !== 'open') return jsonErr('Voting is only allowed on open PRs', 409, request);
+  if (!pr.head_sha) return jsonErr('The candidate revision is not available yet. Retry after the repository sync completes.', 409, request);
 
   // Resolve duplicate parents within the same immutable repository identity.
   if (decision === 'duplicate' && parentPrNumber) {
@@ -157,6 +186,21 @@ export async function handleVote(request: Request, env: Env): Promise<Response> 
 
   // 7. Build OASIS comment body matching comment_templates.md
   const decisionLabel = decision === 'accept' ? 'Accept' : decision === 'modify' ? 'Modify' : decision === 'reject' ? 'Reject' : 'Duplicate';
+  const answerLabels: Record<string, string> = {
+    yes: 'Yes', no: 'No', hardening: 'Hardening', not_enough_information: 'Not enough information',
+    duplicate: 'Duplicate', unknown: 'Unknown', needs_modification: 'Needs modification',
+  };
+  const assessmentRows: [string, string | null][] = [
+    ['Vulnerability assessment', assessment.vulnerability_assessment],
+    ['Introduces new vulnerability', assessment.introduced_vulnerability],
+    ['Addresses the security issue', assessment.security_issue_addressed],
+    ['Breaks the codebase', assessment.breaks_codebase],
+  ];
+  const assessmentSection = assessmentRows.some(([, answer]) => answer !== null)
+    ? ['', 'Security assessment:', '', '| Question | Answer |', '| :-- | :-- |',
+      ...assessmentRows.filter((row): row is [string, string] => row[1] !== null)
+        .map(([label, answer]) => `| ${label} | ${answerLabels[answer]} |`)]
+    : [];
   let commentBody: string;
   if (decision === 'duplicate') {
     commentBody = [
@@ -176,6 +220,7 @@ export async function handleVote(request: Request, env: Env): Promise<Response> 
       '| | |',
       '| :-- | :-- |',
       `| Decision | ${decisionLabel} |`,
+      ...assessmentSection,
       '',
       commentSection('Reason', summary),
       '',
@@ -191,6 +236,7 @@ export async function handleVote(request: Request, env: Env): Promise<Response> 
       '| :-- | :-- |',
       `| Decision | ${decisionLabel} |`,
       `| Confidence | ${confidence} |`,
+      ...assessmentSection,
       '',
       commentSection('Summary', summary),
       '',
@@ -380,9 +426,15 @@ export async function handleVote(request: Request, env: Env): Promise<Response> 
   let voteRecorded = false;
   try {
     await env.DB.prepare(
-      `INSERT INTO user_votes (github_login, pr_id, repo_name, pr_number, decision, parent_pr_id, team_id, comment_id, voted_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).bind(session.github_login, pr.id, pr.repo_name, pr.number, decisionKey, parentPrId, teamId, commentId, now).run();
+      `INSERT INTO user_votes
+         (github_login, github_user_id, pr_id, repo_name, pr_number, decision, parent_pr_id, team_id, comment_id, voted_at,
+          vulnerability_assessment, introduced_vulnerability, security_issue_addressed, breaks_codebase, head_sha)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).bind(
+      session.github_login, session.github_user_id, pr.id, pr.repo_name, pr.number, decisionKey, parentPrId, teamId, commentId, now,
+      assessment.vulnerability_assessment, assessment.introduced_vulnerability,
+      assessment.security_issue_addressed, assessment.breaks_codebase, pr.head_sha,
+    ).run();
     await env.DB.prepare(`
       UPDATE validation_requests
       SET status = 'responded', updated_at = ?

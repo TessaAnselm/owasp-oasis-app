@@ -3,6 +3,8 @@ import { useState } from 'react'
 import { AuthProvider } from './context/AuthContext'
 import { StarPromptProvider, useHoldStarPrompt } from './context/StarPromptContext'
 import Nav from './components/Nav'
+import { MyTeamsProvider } from './context/MyTeamsContext'
+import TeamInvitationNotice from './components/TeamInvitationNotice'
 import Footer from './components/Footer'
 import PreviewBanner from './components/PreviewBanner'
 import AwardBanner from './components/AwardBanner'
@@ -23,6 +25,8 @@ import FixCostCalculator from './pages/FixCostCalculator'
 import Admin from './pages/Admin'
 import AdminAnalytics from './pages/AdminAnalytics'
 import AnalyticsTracker from './components/AnalyticsTracker'
+import { guideRoutes } from './pages/GuideRoutes'
+import WorkspaceFirstAccessOnboarding from './pages/workspace/WorkspaceFirstAccessOnboarding'
 
 function LegacyWorkspaceLink({ path }: { path: string }) {
   const { search, hash } = useLocation()
@@ -49,7 +53,9 @@ function AppShell() {
       {!isStandalone && <Nav onOpenOnboarding={() => setOnboardingOpen(true)} />}
       <AwardBanner />
       <main id="main-content" tabIndex={-1}>
+        <TeamInvitationNotice />
         <Routes>
+          {guideRoutes}
           <Route path="/" element={<Home />} />
           <Route path="/home" element={<Navigate to="/" replace />} />
           <Route path="/about" element={<About />} />
@@ -64,6 +70,7 @@ function AppShell() {
           <Route path="/workspace/contributors" element={<LegacyWorkspaceLink path="/workspace/validators" />} />
           <Route path="/workspace/validators" element={<Workspace activeTab="contributors" />} />
           <Route path="/workspace/maintainers" element={<Workspace activeTab="maintainers" />} />
+          <Route path="/workspace/maintainer-workspace" element={<Workspace activeTab="maintainer-workspace" />} />
           <Route path="/workspace/teams" element={<Workspace activeTab="teams" />} />
           {/* Intentionally unlisted: available by direct link, but omitted from Workspace navigation. */}
           <Route path="/workspace/tools" element={<LegacyWorkspaceLink path="/workspace/fix-automation" />} />
@@ -88,6 +95,7 @@ function AppShell() {
       </main>
       {!isStandalone && !isWorkspace && <Footer />}
       {!isStandalone && <OnboardingModal isOpen={onboardingOpen} onClose={() => setOnboardingOpen(false)} />}
+      {!isStandalone && <WorkspaceFirstAccessOnboarding anotherOnboardingOpen={onboardingOpen} />}
     </>
   )
 }
@@ -96,9 +104,9 @@ export default function App() {
   return (
     <AuthProvider>
       <StarPromptProvider>
-        <BrowserRouter><WorkspaceProvider>
+        <BrowserRouter><MyTeamsProvider><WorkspaceProvider>
           <AppShell />
-        </WorkspaceProvider></BrowserRouter>
+        </WorkspaceProvider></MyTeamsProvider></BrowserRouter>
       </StarPromptProvider>
     </AuthProvider>
   )
