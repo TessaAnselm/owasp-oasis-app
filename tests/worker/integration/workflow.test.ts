@@ -476,16 +476,22 @@ describe('maintainer and upstream workflow', () => {
     mockLiveCandidatePR('test-head-sha');
     const admin = await createTestSession(env, { github_user_id: 7505051, github_login: 'humor4fun' });
     const reason = 'é'.repeat(2000);
-    const decide = (value?: string) => SELF.fetch(requestWithSession(
-      '/api/pr-panel/1001/maintainer-decision', admin, makeCsrf(), { decision: 'accepted', reason: value },
+    const decide = (value?: string, expectedHeadSha: string | null = 'test-head-sha') => SELF.fetch(requestWithSession(
+      '/api/pr-panel/1001/maintainer-decision', admin, makeCsrf(),
+      { decision: 'accepted', reason: value, expected_head_sha: expectedHeadSha },
     ));
 
     expect((await decide(reason)).status).toBe(200);
     for (const invalid of [undefined, '', '   ', reason + 'é']) {
       expect((await decide(invalid)).status).toBe(400);
     }
+    // A valid reason without the reviewed revision is also rejected (PR #149 commit 32ec473).
+    const missingRevision = await decide('Valid reason, no revision.', null);
+    expect(missingRevision.status).toBe(400);
+    expect((await missingRevision.json()).error).toMatch(/expected_head_sha/);
 
-    // TA2: Exercise Unicode at the reason limit and reject missing, blank, or overlong reasons.
+    // TA2: Exercise Unicode at the reason limit and reject missing, blank, or overlong reasons,
+    // and a decision that does not name the reviewed revision.
     // Verify validation failures leave the saved decision intact so review history stays reliable.
     const history = await env.DB.prepare('SELECT reason FROM maintainer_decisions WHERE pr_id = 1001').all();
     expect(history.results).toEqual([{ reason }]);
@@ -506,6 +512,9 @@ describe('maintainer and upstream workflow', () => {
     let canMaintain = true;
     fetchMock.when(req => req.method === 'GET' && req.url === 'https://api.github.com/repos/upstream/project')
       .respondWith(async () => Response.json({ id: 500, permissions: { maintain: canMaintain } }));
+    // canManagePR also confirms the signed-in GitHub user (PR #149 commit 3d07610).
+    fetchMock.when(req => req.method === 'GET' && req.url === 'https://api.github.com/user')
+      .respondWith(async () => Response.json({ id: 811, login: 'maintainer', name: 'Maintainer' }));
 
     // TA2: Vary GitHub access and the live and synced revisions before submitting decisions.
     // This checks that stale or unauthorized decisions never enter history. Seeds and traces make failures repeatable.
@@ -528,7 +537,10 @@ describe('maintainer and upstream workflow', () => {
       } else {
         const reason = `Seeded review at step ${step}`;
         const decision = action === 'approve' ? 'accepted' : 'changes_requested';
-        const response = await SELF.fetch(requestWithSession('/api/pr-panel/1001/maintainer-decision', maintainer, makeCsrf(), { decision, reason }));
+        // The maintainer reviews the revision OASIS shows them: the last synced head.
+        const response = await SELF.fetch(requestWithSession('/api/pr-panel/1001/maintainer-decision', maintainer, makeCsrf(), {
+          decision, reason, expected_head_sha: syncedSha,
+        }));
         const saved = await env.DB.prepare('SELECT head_sha, decision FROM maintainer_decisions WHERE pr_id = 1001 AND reason = ?')
           .bind(reason).first();
         const expectedStatus = !canMaintain ? 403 : syncedSha !== liveSha ? 409 : 200;
@@ -546,7 +558,7 @@ describe('maintainer and upstream workflow', () => {
     mockLiveCandidatePR('test-head-sha');
     const admin = await createTestSession(env, { github_user_id: 7505051, github_login: 'humor4fun' });
     const accepted = await SELF.fetch(requestWithSession('/api/pr-panel/1001/maintainer-decision', admin, makeCsrf(), {
-      decision: 'accepted', reason: 'Reviewed the candidate.',
+      decision: 'accepted', reason: 'Reviewed the candidate.', expected_head_sha: 'test-head-sha',
     }));
     expect(accepted.status).toBe(200);
     fetchMock.when(req => req.method === 'GET' && req.url === 'https://api.github.com/repos/upstream/project')
@@ -630,7 +642,7 @@ describe('maintainer and upstream workflow', () => {
         SELF.fetch(new Request('http://localhost/api/workspace/prs', { headers })),
         SELF.fetch(new Request('http://localhost/api/pr-panel/1001/validation-evidence', { headers })),
         index < 3 ? SELF.fetch(requestWithSession('/api/pr-panel/1001/maintainer-decision', admin, makeCsrf(), {
-          decision: 'accepted', reason: `Reviewed candidate ${index}.`,
+          decision: 'accepted', reason: `Reviewed candidate ${index}.`, expected_head_sha: 'test-head-sha',
         })) : null,
       ]);
       expect(queue.status).toBe(200);

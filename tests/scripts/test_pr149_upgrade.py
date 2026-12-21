@@ -14,6 +14,8 @@ FEATURE_MIGRATIONS = (
     "repository_stewardship",
     "repository_role_removal_history",
     "verified_maintainer_display_name",
+    "maintainer_removal_attribution",
+    "revision_specific_validator_votes",
 )
 
 
