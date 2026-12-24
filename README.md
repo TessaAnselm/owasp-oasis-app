@@ -253,7 +253,7 @@ The worker handles all server-side logic. Here is what each module is responsibl
 | `security.ts` | Content Security Policy, security response headers, CORS preflight, CSRF token generation and validation, rate limiting (KV-backed), `jsonOk`/`jsonErr` response helpers |
 | `validation.ts` | Sanitizes and validates all user input: email (RFC 5322 + blocklist), GitHub username, name, role, request body size and JSON parsing |
 | `db.ts` | All D1 read/write operations: upsert repos, PRs, participants, contributors; sync state key/value store; `rebuildContributors` aggregation |
-| `responseBadges.ts` | Calculates First Responder, Fast Responder, and Coverage Contributor independently of reputation and vote weight |
+| `responseBadges.ts` | Calculates Validation Contributor, First Responder, Fast Responder, and Coverage Contributor independently of reputation and vote weight; recorded historical validations count toward the first two |
 | `github.ts` | GitHub REST API client (`ghFetch`, `ghFetchAll` with pagination); parses OASIS decision comments (`accept`/`modify`/`reject`); detects SAST tool from PR body; filters automated/bot accounts |
 | `sync.ts` | `runSync` — full sync for cron (1000 subrequest limit, fetches reactions); `runSyncOneRepo` — cursor-based chunked sync for manual trigger (10 PRs per call, 50 subrequest limit); shared `processPR` function used by both |
 | `hubspot.ts` | Queues registration and application contact data in D1, then syncs it to HubSpot with retries and privacy-safe logging |
@@ -337,6 +337,32 @@ The OAuth callback URL registered in the GitHub app must be `https://preview.owa
 
 ---
 
+## Team invitation notifications
+
+Signed-in users with pending Team invitations see one dismissible notification
+with the invitation count. **View invitations** opens **Workspace → Teams →
+Your teams**, where each invitation can be accepted or declined. Invitations to
+inactive Teams and resolved invitations are excluded. OASIS does not currently
+expire invitations automatically.
+
+Dismissing the notification leaves invitations pending and hides the reminder
+for the current login session, including page reloads and other tabs on the same
+origin. The dismissal covers invitations through the highest dismissed invite
+ID, so a later invitation shows the reminder again. The browser stores only
+this numeric watermark under a non-authenticating session-digest key; invitation
+details and session credentials are not stored in local storage. If browser
+storage is unavailable, dismissal lasts until the page reloads. Invitation state
+refreshes on login, window focus, and responses from Your teams.
+
+The existing authenticated `/api/teams/mine` endpoint supplies invitation state
+and a UI-only `notification_session` digest with `Cache-Control: no-store`.
+`POST /api/teams/:id/members` accepts `decline_invite` alongside `accept_invite`;
+both require the invitee's session, CSRF protection, and a pending invitation to
+an active Team. Acceptance resolves the invitation and creates membership in
+one database transaction. No schema migration is required.
+
+---
+
 ## Voting system
 
 Validators can submit their OASIS validation decision directly from the workspace PR panel.
@@ -359,6 +385,7 @@ Validators can submit their OASIS validation decision directly from the workspac
 - One vote per user per PR (enforced in both D1 and the UI)
 - Voting only permitted on open PRs
 - Reject votes require a `summary` (reason); Accept/Modify require `confidence` (Low/Medium/High) and a `summary`
+- Accept, Modify, and Reject may include optional answers about vulnerability validity, security regressions, remediation, and functional regressions. Hardening is one vulnerability-classification answer, never a final vote. Reject's required Summary and optional Blocking issues / To reconsider fields explain why the proposal should not proceed. Duplicate keeps its parent-PR workflow and has no assessment questions.
 - All text fields capped at 2000 characters
 
 ### Comment format
@@ -372,6 +399,12 @@ Validation summary:
 | Decision | Accept |
 | Confidence | High |
 
+Security assessment:
+
+| Question | Answer |
+| :-- | :-- |
+| Vulnerability assessment | Yes |
+
 ### Summary
 
 ...
@@ -380,6 +413,14 @@ Validation summary:
 
 ...
 ```
+
+When supplied, Accept, Modify, and Reject comments also include a **Security
+assessment** table with only the questions the reviewer answered, placed
+directly after the decision table and before the first `###` section.
+Unanswered questions remain absent from the comment and NULL in D1; they are
+not converted to an unknown answer. The sync only reads an assessment table
+that appears before the first `###` heading, so text inside the free-text
+sections can never be read back as assessment answers.
 
 Reject votes post:
 ```

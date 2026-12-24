@@ -139,7 +139,9 @@ Full handler tests with real workerd + in-memory D1/KV:
 - POST /api/vote → accept/modify/reject/duplicate
 - CSRF & authentication validation
 - Closed PR rejection
-- Duplicate vote prevention
+- Prevents a second vote on the same revision while allowing a new vote
+  after the PR head SHA changes
+- Preserves prior revision votes for exact-revision evidence
 - D1 updates (user_votes, pull_requests consensus, pr_participants)
 - Rate limiting (5 votes/60s per user)
 
@@ -291,6 +293,44 @@ k6 or Artillery for:
 - Leaderboard query performance
 - Sync cron scalability
 
+## Team invitation notification checks
+
+Run the focused Worker regressions:
+
+```bash
+npx vitest run tests/worker/integration/teamInvitations.test.ts tests/worker/integration/teams.test.ts
+```
+
+These cover invitee-only reads, pending/active filtering, uncached responses,
+non-authenticating session scope and rotation, CSRF and identifier validation,
+accept/decline outcomes, replay, and concurrent accept versus decline.
+
+For local browser validation, run `npm run preview:teams` and open
+`http://127.0.0.1:4175/workspace`. The loopback-only demo uses in-memory D1, dummy
+accounts, and blocks outbound Worker requests. Its default `demo-owner` account
+has a pending invitation from **Web application defenders**. Restart the demo to
+reset invitation state and generate fresh login sessions. Set
+`TEAMS_PREVIEW_PORT` to choose another port.
+
+1. Confirm the notification shows one invitation. Use **View invitations** and
+   verify focus moves to the invitation heading and both response actions work.
+2. Dismiss, navigate, and reload: the notification remains hidden, but Teams
+   still lists the invitation. Add another pending invitation without changing
+   login session: the reminder returns for the new invitation. Restart the demo
+   and reload: the new login session displays the reminder again.
+3. As the admin demo persona, invite the owner to another Team you manage.
+   Return to the owner and confirm one combined notification counts both
+   invitations. Decline one: the count decreases. Accept the last: the banner
+   disappears and the user joins that Team.
+4. Revoke an invitation from another tab after loading the recipient's list.
+   Respond to the stale invitation: show an explanation, refresh the list, and
+   update the count without adding membership.
+5. Verify anonymous and no-invitation states, keyboard actions, another tab's
+   dismissal, a failed invitation read followed by Retry, and a narrow viewport.
+
+Local browser evidence and remaining preview checks are recorded in
+[Team invitation verification](docs/evidence/team-invitations/README.md).
+
 ## Google Sheets workflow privacy
 
 Run `python3 tests/scripts/test_sheets_workflow.py` to execute the export
@@ -298,6 +338,43 @@ workflow shell steps with synthetic contact data and a mock HTTP client.
 These checks verify that success and failure paths never print contact data,
 that only aggregate counts are reported, and that failed registration fetches
 stop the step. GitHub validation runs this check separately from `npm run check`.
+
+## Repository management and maintainer workflow
+
+The stewardship and maintainer integration tests live in:
+
+- `tests/worker/integration/repoManagement.test.ts`
+- `tests/worker/integration/verifiedMaintainers.test.ts`
+- `tests/worker/integration/workflow.test.ts`
+- `tests/worker/integration/vote.test.ts`
+
+Run the focused Worker boundary tests with:
+
+```bash
+npx vitest run tests/worker/integration/repoManagement.test.ts \
+  tests/worker/integration/verifiedMaintainers.test.ts \
+  tests/worker/integration/workflow.test.ts \
+  tests/worker/integration/vote.test.ts
+```
+
+The GitHub requests in these tests are mocked. They verify authorization,
+revision checks, repository IDs, retries, and audit records. Upstream submission
+tests also verify that a created PR whose head SHA differs from the approved
+SHA is marked failed and closed when GitHub confirms the close request. They
+do not replace preview testing with an OAuth account and a controlled GitHub
+repository. `npm run db:seed` applies the current `schema.sql` snapshot and
+development seed data to the local D1 database; upgrade behavior must be
+validated by applying ordered files from `migrations/` to a separate empty
+local database. Never use the seed command against a remote database.
+
+Migration `0025_revision_specific_validator_votes.sql` adds
+`validator_revision_votes` and copies votes with a known head SHA. The
+production Worker can continue using the PR-level key on `user_votes`.
+Before deploying to the shared D1 database, check the remote migration
+history for earlier filenames from this PR, including
+`0023_verified_maintainer_display_name.sql` and the original form of
+`0025_revision_specific_validator_votes.sql`. If either ran, prepare a
+forward repair against the actual deployed schema before proceeding.
 
 ## Local repository language review
 

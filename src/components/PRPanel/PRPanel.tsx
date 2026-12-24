@@ -5,7 +5,7 @@
  * Vote bar: Accept / Modify / Reject (open PRs only)
  * VoteForm drawer slides up from bottom when a decision is selected.
  */
-import { useState, useEffect, useRef } from 'react'
+import { useState, useEffect, useLayoutEffect, useRef } from 'react'
 import { useAuth } from '../../context/AuthContext'
 import { useStarPrompt } from '../../context/StarPromptContext'
 import VoteForm, { type Decision } from '../VoteForm'
@@ -29,6 +29,7 @@ export interface PanelPR {
   number: number
   title: string
   severity?: string | null
+  head_sha?: string | null
   state: string
   html_url: string
   consensus_accept: number
@@ -163,7 +164,63 @@ export default function PRPanel({ pr, myVotes, onClose, onVoteSuccess, presentat
   const [detailsRetry, setDetailsRetry] = useState(0)
 
   const bodyRef = useRef<HTMLDivElement>(null)
+  const contentRef = useRef<HTMLDivElement>(null)
   const prevPrId = useRef<number | null>(null)
+
+  // The inline panel begins below the workspace header and filters, whose
+  // height changes when they wrap. Size it from its actual viewport position
+  // so the review footer stays visible while the tab content scrolls.
+  useLayoutEffect(() => {
+    if (!pr || presentation !== 'inline' || expanded) return
+    const panel = panelRef.current
+    if (!panel) return
+
+    let frame = 0
+    const updateHeight = () => {
+      frame = 0
+      const viewportBottom = window.visualViewport
+        ? window.visualViewport.offsetTop + window.visualViewport.height
+        : window.innerHeight
+      // Mobile stacks the list above the panel. Keep enough document height
+      // for scrollIntoView; sizing from the panel's pre-scroll position would
+      // shrink the page and push the footer below the fold again.
+      const available = window.matchMedia('(max-width: 767px)').matches
+        ? Math.floor(window.innerHeight * 0.75)
+        : Math.max(0, Math.floor(viewportBottom - panel.getBoundingClientRect().top - 12))
+      const height = `${available}px`
+      if (panel.style.getPropertyValue('--prp-inline-height') !== height) {
+        panel.style.setProperty('--prp-inline-height', height)
+      }
+    }
+    const scheduleUpdate = () => {
+      if (!frame) frame = window.requestAnimationFrame(updateHeight)
+    }
+
+    updateHeight()
+    // In the stacked mobile layout the candidate list comes first.
+    if (window.matchMedia('(max-width: 767px)').matches &&
+        panel.getBoundingClientRect().top > window.innerHeight - 120) {
+      panel.scrollIntoView({ block: 'start', inline: 'nearest', behavior: 'auto' })
+    }
+    const observer = new ResizeObserver(scheduleUpdate)
+    observer.observe(panel.parentElement ?? panel)
+    const workspaceContent = panel.closest('.ws-content')
+    if (workspaceContent) observer.observe(workspaceContent)
+    document.querySelectorAll('.ws-screen-header, .ws-toolbar, .ws-filter-summary').forEach(element => observer.observe(element))
+    window.addEventListener('resize', scheduleUpdate)
+    window.addEventListener('scroll', scheduleUpdate, true)
+    window.visualViewport?.addEventListener('resize', scheduleUpdate)
+    window.visualViewport?.addEventListener('scroll', scheduleUpdate)
+    return () => {
+      observer.disconnect()
+      window.removeEventListener('resize', scheduleUpdate)
+      window.removeEventListener('scroll', scheduleUpdate, true)
+      window.visualViewport?.removeEventListener('resize', scheduleUpdate)
+      window.visualViewport?.removeEventListener('scroll', scheduleUpdate)
+      if (frame) window.cancelAnimationFrame(frame)
+      panel.style.removeProperty('--prp-inline-height')
+    }
+  }, [pr?.id, presentation, expanded, params.toString()])
 
   // Reset panel state when PR changes
   useEffect(() => {
@@ -177,10 +234,18 @@ export default function PRPanel({ pr, myVotes, onClose, onVoteSuccess, presentat
       setDetailsRetry(0)
       setNudgeDismissed(false)
       if (bodyRef.current) bodyRef.current.scrollTop = 0
+      if (contentRef.current) contentRef.current.scrollTop = 0
     }
   }, [pr])
 
-  // Fetch details when PR changes
+  useEffect(() => {
+    if (bodyRef.current) bodyRef.current.scrollTop = 0
+    if (contentRef.current) contentRef.current.scrollTop = 0
+  }, [activeTab])
+
+  useEffect(() => setVoteDecision(null), [pr?.head_sha])
+
+  // Fetch details when the candidate or its known revision changes
   useEffect(() => {
     if (!pr) return
     const controller = new AbortController()
@@ -191,7 +256,7 @@ export default function PRPanel({ pr, myVotes, onClose, onVoteSuccess, presentat
       .catch(err => { if (!controller.signal.aborted) setDetailsError(err.message) })
       .finally(() => { if (!controller.signal.aborted) setDetailsLoading(false) })
     return () => controller.abort()
-  }, [pr?.id, detailsRetry])
+  }, [pr?.id, pr?.head_sha, detailsRetry])
 
   // Record aggregate active-review time without sending a login or stable user
   // identifier. Hidden or idle tabs do not accrue active seconds.
@@ -237,6 +302,7 @@ export default function PRPanel({ pr, myVotes, onClose, onVoteSuccess, presentat
     document.addEventListener('keydown', trap)
     return () => { document.body.style.overflow = oldOverflow; document.removeEventListener('keydown',trap); previous?.focus() }
   }, [!!pr, modal])
+  const revisionReady = Boolean(pr?.head_sha && details?.head_sha === pr.head_sha)
   useEffect(() => {
     if (!pr) return
     const key = (e: KeyboardEvent) => {
@@ -250,7 +316,7 @@ export default function PRPanel({ pr, myVotes, onClose, onVoteSuccess, presentat
         else onClose()
         return
       }
-      if (!preferences.keyboardShortcuts || field || e.ctrlKey || e.metaKey || e.altKey || !user || pr.state !== 'open' || myVotes.has(pr.id)) return
+      if (!preferences.keyboardShortcuts || field || e.ctrlKey || e.metaKey || e.altKey || !user || !revisionReady || pr.state !== 'open' || myVotes.has(pr.id)) return
       if ((e.target as HTMLElement)?.closest('button,a,[role=tab]')) return
       const decisions: Record<string,Decision> = { a:'accept',m:'modify',r:'reject',d:'duplicate' }
       const decision = decisions[e.key.toLowerCase()]
@@ -258,7 +324,7 @@ export default function PRPanel({ pr, myVotes, onClose, onVoteSuccess, presentat
     }
     document.addEventListener('keydown',key)
     return () => document.removeEventListener('keydown',key)
-  }, [pr, submitting, voteDecision, expanded, preferences.keyboardShortcuts, user, myVotes, onClose])
+  }, [pr, submitting, voteDecision, expanded, preferences.keyboardShortcuts, user, myVotes, onClose, revisionReady])
 
   if (!pr) return null
 
@@ -314,6 +380,8 @@ export default function PRPanel({ pr, myVotes, onClose, onVoteSuccess, presentat
       <aside ref={panelRef} tabIndex={-1} className={"prp-panel prp-panel--open prp-v3 " + (expanded ? "prp-panel--expanded" : presentation === "inline" ? "prp-panel--inline" : "")}
              role={modal ? "dialog" : "region"} aria-modal={modal || undefined}
              aria-label={`PR #${activePR.number} details`}>
+
+        <div className="prp-panel-content" ref={contentRef}>
 
         {/* Header */}
         <div className="prp-header">
@@ -395,12 +463,13 @@ export default function PRPanel({ pr, myVotes, onClose, onVoteSuccess, presentat
             <WorkflowTab prId={activePR.id} isAdmin={user?.role === 'admin'} />
           )}
         </div>
+        </div>
 
         {/* Review footer: one decision bar, followed by its form. Keeping this
             below the scrollable detail content matches the reference workflow
             and prevents the form from obscuring a diff or comment thread. */}
         <div className="prp-vote-footer">
-          {isOpen && user && !myVote && (
+          {isOpen && user && revisionReady && !myVote && (
             <div className="prp-vote-bar" aria-label="Your validation">
               <span className="prp-vote-label">Your validation</span>
               {(['accept', 'modify', 'reject', 'duplicate'] as Decision[]).map(d => {
@@ -410,18 +479,19 @@ export default function PRPanel({ pr, myVotes, onClose, onVoteSuccess, presentat
               })}
             </div>
           )}
-          {isOpen && user && myVote && (
+          {isOpen && user && revisionReady && myVote && (
             <div className="prp-vote-complete" role="status">
               <span className="prp-vote-complete-icon" aria-hidden="true">✓</span>
               <span>You voted <strong>{DECISION_LABELS[myVote]}</strong>. Your OASIS comment is on the GitHub PR.</span>
             </div>
           )}
+          {isOpen && user && !revisionReady && !detailsLoading && <p role="status">Refresh after this candidate revision syncs to submit a vote.</p>}
           {!user && isOpen && <div className="prp-vote-complete"><span>Sign in with GitHub to cast your validation.</span><a href="/api/auth/login" className="prp-nudge-signin">Sign in with GitHub</a></div>}
           {!isOpen && <div className="prp-vote-complete"><span>This candidate fix is closed. Voting is disabled.</span></div>}
-          {voteDecision && !myVote && isOpen && (
+          {voteDecision && !myVote && isOpen && revisionReady && (
             <div className="prp-vote-form">
               <VoteForm
-                key={activePR.id}
+                key={`${activePR.id}:${activePR.head_sha}`}
                 onSubmittingChange={setSubmitting}
                 pr={activePR}
                 initialDecision={voteDecision}
